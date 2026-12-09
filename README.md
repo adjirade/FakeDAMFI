@@ -1,5 +1,9 @@
 # fakedAMFI — AMFIPresence.kext on this machine
 
+<p align="center">
+  <img src="assets/icons/fakedamfi-icon-256.png" width="128" alt="FakeDAMFI logo">
+</p>
+
 Source: https://github.com/awesomenull-dev/fakedAMFI @ `f9d3aff7d3c3cbe13b46ce31953c53b12944d4e4`
 License: MIT. Source copy is in `AMFIPresence/`, build output in `build/AMFIPresence.kext`
 (`com.awesomenull.fakedamfi` 1.0.0).
