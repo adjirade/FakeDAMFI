@@ -1,0 +1,4 @@
+KC=/System/Volumes/Preboot/1B6FDEB4-C59F-4699-9511-4AB59D57B23C/boot/System/Library/KernelCollections/BootKernelExtensions.kc
+-rwxr-xr-x  1 root  wheel  67600384 Nov  6 12:12 /System/Volumes/Preboot/1B6FDEB4-C59F-4699-9511-4AB59D57B23C/boot/System/Library/KernelCollections/BootKernelExtensions.kc
+/System/Volumes/Preboot/1B6FDEB4-C59F-4699-9511-4AB59D57B23C/boot/System/Library/KernelCollections/BootKernelExtensions.kc: Mach-O 64-bit x86_64
+--- simbol platform-binary / TCC ---
