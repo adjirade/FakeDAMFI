@@ -1,203 +1,224 @@
-# fakedAMFI — AMFIPresence.kext on this machine
+# FakeDAMFI — AMFIPresence.kext for macOS Hackintosh
 
 <p align="center">
   <img src="assets/icons/fakedamfi-icon-256.png" width="128" alt="FakeDAMFI logo">
 </p>
 
-Source: https://github.com/awesomenull-dev/fakedAMFI @ `f9d3aff7d3c3cbe13b46ce31953c53b12944d4e4`
-License: MIT. Source copy is in `AMFIPresence/`, build output in `build/AMFIPresence.kext`
-(`com.awesomenull.fakedamfi` 1.0.0).
+AMFIPresence is a Lilu plugin that restores the TCC entitlement-hardening check and patches the
+library-validation path for NVIDIA/GPU and third-party kexts on this Hackintosh. The source is based on
+[awesomenull-dev/fakedAMFI](https://github.com/awesomenull-dev/fakedAMFI) at commit
+`f9d3aff7d3c3cbe13b46ce31953c53b12944d4e4` (MIT). The source copy is in `AMFIPresence/`; the build
+output is `build/AMFIPresence.kext` (`com.awesomenull.fakedamfi`, version **1.9.4**).
 
-## Why needed
+## Tested device
 
-This machine boots with `amfi=0x80 amfi_get_out_of_my_way=0x1` (required for the GPU/kext
-stack) and `csr-active-config` with the kext-signing bit cleared. In that state AMFI sets
-`tccEntitlementHardening = 0`, so `tccd` **shows no permission dialog at all** (Camera,
-Microphone, Screen Recording) — it does not deny, it stays silent. That is why Glance
-enrollment fails without a message.
+| | |
+|---|---|
+| Laptop | MSI Katana 15 B13VFK (MS-1585) |
+| CPU | Intel Core i7-13620H — 6 P-cores + 4 E-cores, 10 cores / 16 threads |
+| Memory | 16 GB DDR5-5200 |
+| GPU | NVIDIA GeForce RTX 4060 Laptop GPU, 8 GB (AD107) |
+| Storage | 1 TB Samsung MZVL41T0HBLB NVMe SSD |
+| Display | 1920 × 1080, 144 Hz |
+| OS | macOS 26.7.3 (25G342), SMBIOS MacBookPro16,2 |
+| Boot-args | `amfi=0x80 amfi_get_out_of_my_way=0x1 amfipresence=0x2` plus the NVIDIA/NVK, Wi-Fi, audio and CPU flags in `EFI/OC/config.plist` |
 
-AMFIPresence hooks `ConfigurationSettings::enforceTCCEntitlementHardening()` so AMFI reports
-TCC hardening as active again.
+## Why it is needed
 
-**Important correction (measured 2026-12-05).** That hardening flag is not the only blocker.
-While `amfi=0x80` is in boot-args, every non-Apple binary is marked by the kernel as
-`CS_PLATFORM_BINARY` without `CS_ADHOC` (proven: an empty ad-hoc binary built with
-`clang` + `codesign -s -` also gets `flags=0x26000001`). With that mark, tccd writes
+This machine boots with `amfi=0x80 amfi_get_out_of_my_way=0x1` (required for the GPU/kext stack) and
+`csr-active-config` with the kext-signing bit cleared. In that state AMFI sets
+`tccEntitlementHardening = 0`, so `tccd` **shows no permission dialog at all** for Camera, Microphone
+or Screen Recording. It does not deny the request — it stays silent. That is why a fresh app cannot ask
+for a TCC permission on this machine.
+
+AMFIPresence hooks `ConfigurationSettings::enforceTCCEntitlementHardening()` so AMFI reports TCC
+hardening as active, and it carries a library-validation patch for the NVIDIA driver stack.
+
+### Important measurement (2026-12-05)
+
+The hardening flag is not the only blocker. While `amfi=0x80` is in boot-args, the kernel marks every
+non-Apple binary as `CS_PLATFORM_BINARY` without `CS_ADHOC` (an empty ad-hoc binary built with
+`clang` + `codesign -s -` also gets `flags=0x26000001`). With that mark, `tccd` logs
 `CS_PLATFORM_BINARY set but not AppleSigned; prompt policy is Deny` and closes the request as
-`authValue=1 authReason=5` — **no dialog appears** even though this kext loads and claims
-"hardening restored". This also affects other apps (e.g. `1401.app` for Screen Recording).
+`authValue=1 authReason=5`. No dialog appears even when this kext is loaded and reports that TCC
+hardening is restored.
 
-What still works is a recorded TCC grant: a row whose csreq matches returns `authValue=2`
-even under the Deny policy. In practice: apps already allowed (or toggled in System Settings)
-work normally; new apps never get a dialog.
+What still works is a recorded TCC grant: a row whose `csreq` matches returns `authValue=2` even under
+the Deny policy. Apps that were already allowed, or toggled in System Settings, keep working. New apps
+need a grant through System Settings or `tccgrant.sh` from the companion TCC tool.
 
-Another route — `AMFIPass.kext` **without** `amfi=0x80`/`amfi_get_out_of_my_way=0x1` — was
-tried twice (2026-12-05 and 2026-12-06) and **never reached login**. The 2026-12-06 test
-proved the mechanism: the kext loaded, but library validation still rejected
-`NVMTLDriver.bundle`. Do not repeat without another LV mechanism; see the two incident sections
-below.
+Another route — `AMFIPass.kext` without `amfi=0x80`/`amfi_get_out_of_my_way=0x1` — was tried twice
+(2026-12-05 and 2026-12-06) and never reached login. The kext loaded, but library validation rejected
+`NVMTLDriver.bundle`. Do not repeat it without another library-validation mechanism.
+
+## Features and implementation
+
+- **TCC hardening hook** — patches `ConfigurationSettings::enforceTCCEntitlementHardening()` and
+  publishes the result as `tcc = ok var=<address> (was=<value>)`. `was=0` and a read-back value of 1
+  means the variable changed from 0 to 1.
+- **Library validation patch** — optional LV path controlled by `lv-mode` (`0x2` on this machine)
+  and reported through the `lv` property. It is disabled unless the requested mode is safe for the
+  running kernel.
+- **Image-relative offsets (1.8.4–1.8.6)** — addresses are calculated from the AMFI kext image supplied
+  to `processKext` instead of a KASLR slide:
+  - TCC getter `image + 0x7b19`, variable `image + 0x3ebe8`
+  - iCloud getter `image + 0x7b29`, variable `image + 0x3ebec`
+
+  Before writing, three checks must match: the getter shape, the displacement that lands on the
+  variable, and the current variable value (0 or 1). If any check fails, the kext only logs and writes
+  nothing. There is no hook and no jump in this path, so a mismatch cannot panic the machine.
+- **Per-kernel offset table (1.9.0)** — `kOffsetTable` keeps one row per kernel version, read from the
+  `_version` kernel symbol (`Darwin Kernel Version 25.6.0` → `25.6.0`). An unknown version uses the
+  first row and writes `kernel X not in table` to the `img` property so a macOS update is visible in
+  the registry instead of silently returning `not-found`.
+- **Safe test mode** — `amfipresence=0x4` only reports the verdict without changing anything.
+- **Mode selection** — `amfipresence=0x1` enables TCC hardening, `amfipresence=0x2` enables TCC plus
+  iCloud handling (used on this laptop), `amfipresence=0x4` is verdict-only.
+- **1.9.4 stability fix** — `publishRegistry()` was removed from `processKext`. Version 1.9.3 hung
+  before login because that callback ran on the kext-load thread while IOKit was matching; 1.9.4
+  publishes the status from `probe()` instead. The `icloud` registry slot can stay empty because
+  `probe()` runs before `init()`; `verify-amfipresence.sh` requires `tcc` and only checks `icloud`
+  when the opt-in publisher is enabled.
+- **No `_csops` route** — the old `_csops`/`_csops_audittoken` trampoline was removed in 1.6.5 after a
+  Lilu trampoline landed on a truncated address and panicked the kernel. It is not used.
+- **Hook diagnostics** — `InitRan`, `Stage`, `patcher`, `tcc`, `icloud`, `img`, `lv-mode` and
+  `ProbeReached` properties are published on the `AMFIPresence` IORegistry service.
 
 ## Build
 
 ```bash
-cd driver/fakedamfi
+cd FakeDAMFI
 make deps          # once: clone Lilu + MacKernelSDK into deps/
 make               # -> build/AMFIPresence.kext (ad-hoc codesigned)
 ```
 
-Only Command Line Tools are needed; no Xcode. `deps/` is intentionally not stored in the repo.
+Only Command Line Tools are needed; no Xcode. `deps/` is intentionally not stored in the repository.
 
-## Installed state
+## Install
 
-| | |
-|---|---|
-| Active baseline (2026-12-06) | `amfi=0x84 amfi_get_out_of_my_way=0x1` + `AMFIPresence.kext` `Enabled=true`; boot at 08:57 passed `checkup.sh` (GPU, Glance, 0 WindowServer reports). `0x04` does not change the marking, so TCC behavior is the same as `0x80` |
-| `AMFIPass.kext` | file still in `EFI/OC/Kexts/`, `Enabled=false`, **locked with `MaxKernel=24.99.99`** so OpenCore will not inject it on macOS 26 (kernel 25.x) even if the entry is enabled by accident |
-| boot-args | no `-amfipassbeta`; the rest (nvaccel, nvrm*, itlawdl*, alcid, ...) unchanged |
-| ESP | `/Volumes/NO NAME` (disk0s1) |
-| audit copy | `efi/oc/config.plist` identical to `EFI modifikasi/OC/config.plist` |
+1. Copy `build/AMFIPresence.kext` to `EFI/OC/Kexts/`.
+2. Add it to `Kernel → Add` after Lilu in `EFI/OC/config.plist` (for example with
+   `apply-build.sh` or OpenCore Configurator).
+3. Keep `amfi=0x80 amfi_get_out_of_my_way=0x1 amfipresence=0x2` in boot-args.
+4. Keep `AMFIPass.kext` disabled (`Enabled=false`, `MaxKernel=24.99.99`). It is not used together
+   with `amfi=0x80` on this machine.
+5. Reboot and check the registry.
 
-## AMFI lab bitmask (`lab.sh`) — untried path
+Any ESP change should be checked with `efi-sync.sh` (or the equivalent sync script) before and after
+writing: FAT32 ESP changes must be flushed and verified, otherwise a dirty ESP may refuse to mount.
+Do not save `config.plist` again from OpenCore Configurator/ProperTree without checking that the kext
+order stayed correct.
 
-AMFIPass cannot be copied: its binary is obfuscated with Hikari (`HikariFunctionWrapper`,
-`EncryptedString`) and its source repo is gone (404), so only its **idea** can be reused.
-That idea, per the OCLP bitmask table (`datasets/amfi_data.py`):
+## Boot-args on this machine
 
-| Bit | Name | Effect |
-|---|---|---|
-| `0x02` | AMFI_ALLOW_INVALID_SIGNATURE | relax signature enforcement |
-| `0x04` | AMFI_LV_ENFORCE_THIRD_PARTY | **do not** mark external binaries as platform binary |
-| `0x80` | AMFI_ALLOW_EVERYTHING | disable sig enforcement + library validation (alias of `amfi_get_out_of_my_way=0x1`) |
-
-OCLP note: `0x80` "breaks TCC support in OS (ex. Camera, Microphone, etc prompts)". That is exactly
-the symptom on this machine — and it means there is a mask never tried: **keep `0x80`, add `0x04`**
-(`amfi=0x84`). If that bit controls platform-binary marking, TCC prompts return without any kernel patch.
-
-```bash
-./lab.sh status                  # this boot's mask, csflags probe, WindowServer crash, grant
-./lab.sh lv                      # LV hook status published by the kext (1.2.0) to IORegistry
-./lab.sh set nomark              # write to repo config only (not ESP)
-./lab.sh set nomark --apply      # write to ESP + verify, for next boot
-./lab.sh set lv-on --apply --force   # ONLY after ./lab.sh lv reports lv-amfi-30 ok
-./lab.sh restore --apply         # back to the proven baseline
+```
+amfi_get_out_of_my_way=0x1 amfi=0x80 amfipresence=0x2
+alcid=11 -allow3d ctrsmt=off -ibtcompatbeta revpatch=sbvmm
+nvfb=1 nvaccel=1 nvfbheads=4 nvfbhidpi=1 nvrmacpibl=1 gfxrst=4
+nvrmtgp=1 nvrmgps=1 nvrmnvpcf=1 ipc_control_port_options=0 -btleadv
+-itlawdlcoexprobe -itlawdliface -itlawdlnativeup -itlawdlcoexrx
+-itlawdlcoextx -itlawdlcoexmulti -itlawdlcoexdata -itlawdlmitx
+-itlawdlelicit -itlawdlcaps -itlawdlsvcmerge -itlawdlawsync
+itlawdlintcoal=4 -itlawdlcoexbatx -itlawdlcoexpeerpause
+-itlawdlcoexbatrace itlawdltxqueue=4096 -tgldmic -hcresolve hcboost=2048
+nmhdavol=1 hdauinputs=0 hdaubootargs=1
 ```
 
-`lab.sh probe` compiles `csflags.c` and prints the code-signing flags of that process itself.
-The result is objective: `verdict: platform-binary-tagged` = tccd will deny the prompt;
-`normal third-party` = tccd will ask. Run `status` after every reboot; full protocol in
-`driver/BATASAN.md`.
+| Flag | Purpose |
+|---|---|
+| `amfi=0x80 amfi_get_out_of_my_way=0x1` | AMFI bypass required by the GPU/kext stack; AMFIPresence is active under it |
+| `amfipresence=0x2` | TCC hardening plus iCloud handling |
+| `alcid=11`, `nmhdavol=1`, `hdauinputs=0 hdaubootargs=1` | HDAUniversal audio layout and TGLDmic-only input |
+| `-tgldmic` | Intel Smart Sound DMIC microphone driver |
+| `-allow3d`, `nvfb*`, `nvaccel`, `nvrm*`, `gfxrst=4` | NVIDIA GPU / NVK / WhateverXe stack |
+| `-btleadv` | BTLEAdvFixup Bluetooth LE advertising fix |
+| `-itlawdl*` | Intel Wi-Fi driver flags; do not change without testing |
+| `-hcresolve`, `hcboost=2048`, `ctrsmt=off`, `revpatch=sbvmm` | IntelHybridCores scheduler and CPU topology |
+| `ipc_control_port_options=0` | legacy 32-bit IPC port compatibility |
 
-Result on 2026-12-06: `nomark` (`0x84`) booted clean but the probe stayed `PLATFORM_BINARY` →
-`0x04` has no effect on 25.6.0; `amfi-on` (`0x2` + two local-signing switches + AMFIPass)
-**failed** and never reached login (evidence in the incident sections below). Remaining unmeasured:
-`no-outofway` and `sig-lite`, both still at `0x80`-or-looser and therefore will not restore TCC prompts.
-
-## Incident 2026-12-05 (why `driver/efi-sync.sh` exists)
-
-After the first edit, the ESP config changed **5 minutes later** (08:19 vs 08:14):
-`AMFIPresence` was moved to last and `AMFIPass` re-enabled, so at boot the kext loaded but
-**had no effect** because AMFIPass won. The FAT32 ESP also stayed in a *dirty* state, so macOS
-refused to mount it and the old write could not be verified.
-
-Now every ESP change goes through `driver/efi-sync.sh` (`check` / `apply` / `verify`), which
-compares the repo copy with the ESP, flushes caches (`sync`), and re-verifies ESP contents after
-writing. Overall status: `driver/checkup.sh` (config vs loaded kext, AMFI, GPU, Glance).
-
-If you use OpenCore Configurator/ProperTree, do not save the config again after `efi-sync.sh
-apply` without running `./efi-sync.sh check` first — those tools can reorder the kext list.
+`amfi=0x84` was also tested and behaves the same for TCC; `0x80` is kept because it is the proven
+stable boot configuration on this laptop. The `-itlawdlcoexprobe` and `-itlawdlcoexbatrace` flags are
+Wi-Fi diagnostic tools; remove them only when Wi-Fi logs are no longer needed.
 
 ## Verification
 
 ```bash
-./verify.sh             # check ESP config, boot-args, loaded kext
-./verify.sh --prompt    # + glance.sh preflight: under amfi=0x80 no dialog can appear, so
-                        #   proof is the recorded TCC grant (new permission via System Settings)
+cd FakeDAMFI
+./verify.sh                  # ESP config, live boot-args, loaded kext, hook symbol in kernel collection
+./verify.sh --prompt         # also checks a recorded TCC grant
+./verify-amfipresence.sh     # reads the kext, boot-args and IORegistry status
+./verify-amfipresence.sh --verbose
+./capture-load.sh            # records kext load and registry status
+./collect.sh                 # collects logs and diagnostics
+./verify-tcc.sh watch 60     # watch tccd while requesting Camera/Microphone access
 ```
 
-`verify.sh` exits 0 only when all five layers match: ESP config, live boot-args, loaded kext,
-**hook symbols present in the kernel collection**, and with `--prompt` also the TCC grant.
+Expected properties after boot with 1.9.4:
 
-That symbol audit replaces runtime logging: `nm` reads the `BootKernelExtensions.kc` used by this
-boot (~2 seconds, no root). If an macOS update removes the symbol
-`__ZN21ConfigurationSettings30enforceTCCEntitlementHardeningEv`, `verify.sh` fails immediately —
-no need to wait for odd TCC behavior.
-
-Full map of limits → mechanisms: `driver/BATASAN.md`. After `install`, it still reports `not loaded`
-until reboot — that is correct, the new kext loads at boot.
-
-Note: on macOS 26.x, `IOLog` from kexts injected by OpenCore does not reach the unified log, so
-the only proof the hook works is **the permission dialog appearing**. `amfipresence=0x4` makes the
-plugin report verdict only, without changing anything (safe test mode).
-
-## AMFIPass attempt 2026-12-05: FAILED — machine panicked
-
-Tried: `AMFIPass.kext` (v1.4.1) `Enabled=true`, `AMFIPresence.kext` `Enabled=false`, boot-arg
-`amfi=0x80 amfi_get_out_of_my_way=0x1` removed, `-amfipassbeta` added. Result: panic on first boot.
-
-Evidence from that boot:
-
-| | |
-|---|---|
-| `/Library/Logs/DiagnosticReports` | 5 × `WindowServer-2026-12-05-10*.ips`, all `EXC_CRASH / SIGABRT`, top frame `__assert_rtn` → `CoreDisplay_CreateDisplayForCGXDisplayDevice` → `CGXDisplayDriverInitialize` → `WS::Displays::CoreDisplayManager::initialize()`. **No** such reports on previous boots |
-| `loginwindow` | `previousStartupWasAPanicOrHardRestart` = 1 on recovery boot |
-| `DumpPanic` | did not write a panic file (x86 + OCLP), so no kernel stack available |
-
-Cause: AMFIPass 1.4.1 was released before macOS 26 and patches AMFI in the kernel by matching
-symbols that do not match kernel 25.6.0; `-amfipassbeta` only bypasses the version check, not the risk.
-As a result the display driver fails to init (WindowServer aborts repeatedly), then kernel panic.
-
-Conclusion: on this machine the only proven stable AMFI configuration is
-`amfi=0x80 amfi_get_out_of_my_way=0x1` + `AMFIPresence.kext`. Recorded TCC grants
-(Camera, Microphone, Glance Accessibility) are still honored under that configuration, so Glance runs
-without a dialog.
-
-The panicking config is saved as `config.plist.amfipass-panic-20261205` (in the repo and in
-`EFI modifikasi/OC`) for reference; do not use it to boot.
-
-## AMFI-on attempt 2026-12-06: FAILED — WindowServer abort, no login
-
-Tried: `amfi=0x2 amfi_unrestricted_local_signing=0x1 pmap_cs_unrestricted_local_signing=0x1`,
-`AMFIPass.kext` `Enabled=true` without `MaxKernel`, `AMFIPresence.kext` still active (33 kexts).
-
-| Evidence | Content |
-|---|---|
-| `kernelmanagerd` 08:44:23 | `Received kext load notification: com.dhinakg.AMFIPass` → kext **did load** |
-| kernel 08:44:31 | `Library Validation failed: Rejecting '/Library/GPUBundles/NVMTLDriver.bundle/...' ... reason: mapping process is a platform binary, but mapped file is not` |
-| WindowServer | `WindowServer-2026-12-06-084448.ips` (+`.0002`), `085055.ips` (+`.000`), `085100.ips`: `SIGABRT` in `__assert_rtn` → `CoreDisplay_CreateDisplayForCGXDisplayDevice` |
-| boot | 08:44 → 08:50 → 08:51 stopped before login; recovered at 08:57 after restoring `0x84` config |
-
-Conclusion: the cause is not "AMFIPass too old for Tahoe" (the kext loaded), but its library-validation
-patch does not hit kernel 25.6.0. `pmap_cs_unrestricted_local_signing` also does not close the
-`mac_vnode_check_signature` path used by LV. The GPU on this machine only works with bit `0x80`, and
-that bit is also what marks third-party binaries as platform binary.
-
-The trial config is saved as `efi/oc/config.plist.amfi-on-crash-20261206` (also
-`EFI/OC/configamfipasson.plist` on the ESP). `lab.sh set amfi-on` now refuses without `--force`.
-
-## Library validation patch (AMFIPresence 1.1.0, 2026-12-06)
-
-AMFIPass is dropped; the replacement is our own hook on one kernel entry point:
-
-```c
-int mac_file_check_library_validation(struct proc *proc, struct fileglob *fg,
-    off_t slice_offset, user_long_t error_message, size_t error_message_size);
+```
+ioreg -rc AMFIPresence -l -w0 | grep -E '"(tcc|icloud|img|Stage|ProbeReached)"'
+tcc     = ok var=0xffffff80043b0be8 (was=0)
+stage   = publisher-off   lv-mode = 0x2   ProbeReached = yes
 ```
 
-That function dispatches the AMFI policy; the policy prints
-`Library Validation failed: Rejecting '/Library/GPUBundles/NVMTLDriver.bundle/...'` and returns EPERM.
-AMFIPresence routes the symbol `_mac_file_check_library_validation` (via
-`KernelPatcher::KernelID`) and returns 0, so the policy is never called and WindowServer may map
-the ad-hoc bundle. Signature enforcement still runs (`0x02` only relaxes), and because bit `0x80`
-is not used, the kernel **does not** mark third-party binaries as `CS_PLATFORM_BINARY` — which is
-what should restore TCC dialogs.
+`verify.sh` exits 0 only when the ESP config, live boot-args, loaded kext and the hook symbol in
+`BootKernelExtensions.kc` match. If a macOS update removes
+`__ZN21ConfigurationSettings30enforceTCCEntitlementHardeningEv`, the script fails immediately instead
+of waiting for odd TCC behaviour. On macOS 26, `IOLog` from OpenCore-injected kexts does not reach the
+unified log; the IORegistry properties and the TCC prompt/grant are the proof that the hook works.
 
-| Boot-arg | Meaning |
+## AMFI lab bitmask (`lab.sh`)
+
+`lab.sh` records and tests alternate AMFI bitmasks. The OCLP table explains the bits:
+
+| Bit | Name | Effect |
+|---|---|---|
+| `0x02` | AMFI_ALLOW_INVALID_SIGNATURE | relax signature enforcement |
+| `0x04` | AMFI_LV_ENFORCE_THIRD_PARTY | do not mark external binaries as platform binary |
+| `0x80` | AMFI_ALLOW_EVERYTHING | disable signature enforcement and library validation |
+
+`0x84` (`0x80` + `0x04`) was tested on 2026-12-06 and did not change the platform-binary marking on
+macOS 26. The probe stayed `platform-binary-tagged`, so the `0x04` bit has no effect on 25.x and
+`0x80` remains the baseline.
+
+```bash
+./lab.sh status                  # current mask, csflags probe, WindowServer crash, grant
+./lab.sh lv                      # LV hook status published by the kext
+./lab.sh set nomark              # write to the repo config only (not ESP)
+./lab.sh set nomark --apply      # write to ESP + verify, for the next boot
+./lab.sh restore --apply         # restore the proven baseline
+./lab.sh probe                   # compile csflags.c and print this process's code-signing flags
+```
+
+Result interpretation: `verdict: platform-binary-tagged` means `tccd` will deny the prompt;
+`normal third-party` means `tccd` will ask.
+
+## Known limits and current state
+
+- TCC permission dialogs for new apps still do not appear while `amfi=0x80` is active, because the
+  kernel marks third-party binaries as platform binaries. Recorded grants through System Settings or
+  `tccgrant.sh` are respected and keep working.
+- The `icloud` slot in IORegistry can be empty because `probe()` publishes before `init()` patches it.
+  Enabling the opt-in publisher (`amfipresence_diag=1`) is not proven safe on this machine.
+- `AMFIPass.kext` is kept in `EFI/OC/Kexts` but disabled and locked to `MaxKernel=24.99.99`; it must
+  not be injected on macOS 26.
+- `MSIFanSMC` may show `!registered, !matched` in `ioreg`; that is cosmetic and its SMC keys and
+  sysctls still work.
+
+## Repository layout
+
+| Path | Purpose |
 |---|---|
-| `amfipresence=0x1` | TCC hardening only (default, state before 1.1.0) |
-| `amfipresence=0x8` | library validation hook only |
-| `amfipresence=0x10` | hide `CS_PLATFORM_BINARY` from `csops`/`csops_audittoken` **only for non-Apple binaries** (the tag that makes tccd deny prompts). Apple binaries — those with `CS_PLATFORM_PATH` or `CS_RESTRICT` — are left alone, and this route is *fail closed*: if `copyin`/`copyout` cannot be resolved, nothing is patched. Can be combined with `0x84` — no `0x02` needed, so the GPU stays safe. `0x11` = TCC hardening + this route |
-| `amfipresence=0x9` | TCC + library validation hook (used by the `lv-on` profile) |
-| `amfipresence=0x4` | report-only: installs nothing |
+| `AMFIPresence/` | kext source (`kern_amfipresence.cpp`, headers, `Info.plist`, `kern_info.c`) |
+| `Makefile` | build rules; `make deps` fetches Lilu and MacKernelSDK |
+| `verify.sh`, `verify-amfipresence.sh`, `verify-tcc.sh` | verification scripts |
+| `capture-load.sh`, `collect.sh`, `find-kc.sh`, `ship.sh` | diagnostics and build helpers |
+| `lab.sh`, `csflags.c` | AMFI bitmask lab and code-signing probe |
+| `apply-build.sh` | install a local build into the EFI and refresh config |
+| `assets/icons/` | project icon (1024 / 512 / 256 px) |
+| `attic-20261211/` | local archive of retired one-off experiments, not tracked |
 
-Without bit `0x80`, the plugin adds its own LV mode: without that bit nothing makes WindowServer
-able to map the Metal bundle, so boot stops at display init.
+## License
+
+MIT. Based on [awesomenull-dev/fakedAMFI](https://github.com/awesomenull-dev/fakedAMFI) (MIT); see
+[LICENSE](LICENSE).

@@ -72,6 +72,26 @@ enum PluginMode : uint32_t {
 
 static uint32_t pluginMode = ModeTCC;
 
+/// 1.9.0: the AMFI kext-load callback fires before init() runs, so a mode read only inside init() was
+/// too late. Measured on 1.8.6: the TCC half patched (it is unconditional), but the iCloud half never
+/// ran with `amfipresence=0x2`, because processKext still saw the default ModeTCC. Both entry points
+/// call this, and the boot-arg is read once.
+static bool modeApplied;
+static void applyRequestedMode() {
+	if (modeApplied)
+		return;
+
+	uint32_t requested = 0;
+	if (!PE_parse_boot_argn("amfipresence", &requested, sizeof(requested))) {
+		// 1.9.1: boot-args are not readable this early (measured on 1.9.0: the TCC half patched, the
+		// iCloud half never ran). Stay unapplied so init() tries again once the options node exists.
+		return;
+	}
+
+	modeApplied = true;
+	pluginMode = requested;
+}
+
 /// NVRAM is opt-in as well (amfipresence_nvram=1). Kernel-side NVRAM writes have never once succeeded
 /// on this machine ("nvram=init-failed" on every boot that reached them) and the code paths that did
 /// them froze two boots, so the proven default is: registry only, no NVStorage::init, no sync.
@@ -104,6 +124,10 @@ static char nvDiag[64];
 /// 1.6.4: verdict of the AMFI configuration-settings hook. Until now that route was silent in the
 /// registry, so "prompts still denied" could not be told apart from "the hook never installed".
 static char nvTcc[160];
+/// 1.8.6: the iCloud half and the image probe used to be dropped on the floor, because publishStatus()
+/// only knows the keys listed below. A patch that ran silently looked identical to one that never ran.
+static char nvICloud[160];
+static char nvImg[160];
 
 /// Facts the publisher has to report about itself, because a silent publisher is indistinguishable from
 /// one that never ran: whether init() got past its guards, and how many thread_calls were armed.
@@ -155,6 +179,8 @@ static bool flushStatus() {
 	put("amfipresence-args", nvArgs);
 	put("amfipresence-stage", nvStage);
 	put("amfipresence-diag", nvDiag);
+	put("amfipresence-tcc", nvTcc);
+	put("amfipresence-icloud", nvICloud);
 
 	nv.sync();
 	nv.deinit();
@@ -202,6 +228,10 @@ static void publishStatus(const char *key, const char *value) {
 		storeSlot(nvStage, value);
 	else if (!strcmp(key, "tcc"))
 		storeSlot(nvTcc, value);
+	else if (!strcmp(key, "icloud"))
+		storeSlot(nvICloud, value);
+	else if (!strcmp(key, "img"))
+		storeSlot(nvImg, value);
 
 	// 1.6.2: store only. This used to call flushStatus() here, i.e. NVStorage::init() plus up to eleven
 	// variable writes plus sync on whatever context called publishStatus - at boot that is init() about
@@ -253,22 +283,8 @@ static KernelPatcher::KextInfo kextAMFI {
 /// pass its pointer back to the original implementation.
 struct ConfigurationSettings;
 
-static bool (*orgEnforceTccHardening)(ConfigurationSettings *) {nullptr};
-static bool (*orgEnforceICloudHardening)(ConfigurationSettings *) {nullptr};
-
-static bool wrapEnforceTccHardening(ConfigurationSettings *self) {
-	bool current = orgEnforceTccHardening != nullptr ? orgEnforceTccHardening(self) : false;
-
-	if (pluginMode & ModeReport) {
-		SYSLOG("amfipresence", "AMFI reports TCC entitlement hardening = %d (report only)", current);
-		return current;
-	}
-
-	if (!current)
-		DBGLOG("amfipresence", "forcing AMFI TCC entitlement hardening on");
-
-	return true;
-}
+static constexpr uint8_t kGetterHead[] = {0x55, 0x48, 0x89, 0xe5, 0x83, 0x3d};
+static constexpr uint8_t kGetterTail[] = {0x0f, 0x95, 0xc0, 0x5d, 0xc3};
 
 /// Kernel entry point that dispatches to the AMFI policy for library validation. AMFI logs
 /// "Library Validation failed: Rejecting '<bundle>' ... mapping process is a platform binary, but
@@ -292,6 +308,7 @@ static int (*orgMacFileCheckLV)(struct proc *, struct fileglob *, off_t, user_lo
 static tFileCheckLV orgFileCheckLV30 {nullptr};
 static tFileCheckLV orgFileCheckLV29 {nullptr};
 
+/// Wrapper for the kernel copy of the check, used by bypassLibraryValidation() (ModeLV).
 static int wrapMacFileCheckLV(struct proc *, struct fileglob *, off_t, user_long_t, size_t) {
 	return 0;
 }
@@ -333,32 +350,11 @@ static void lvRouteKext(KernelPatcher &patcher, size_t index, mach_vm_address_t 
 		patcher.clearError();
 }
 
-/// The other half of the TCC problem, and the one that does not need AMFI relaxed.
-///
-/// 1.6.5: the csops hook lived here and was deleted. Routing `_csops` through Lilu cannot work on
-/// this kernel - the trampoline jumps to a truncated address and the machine panics
+/// 1.6.5: the csops hook lived in this file and was deleted. Routing `_csops` through Lilu cannot work
+/// on this kernel - the trampoline jumps to a truncated address and the machine panics
 /// (Kernel-2026-12-08-074331.panic: `wrapCsops+0x30` -> page fault, non-canonical CR2). What restores
-/// the prompts on 25.6.0 is the AMFI hardening hook (processKext), not this one.
+/// the prompts on 25.6.0 is the AMFI hardening data patch in processKext, not a hook.
 
-static bool wrapEnforceICloudHardening(ConfigurationSettings *self) {
-	bool current = orgEnforceICloudHardening != nullptr ? orgEnforceICloudHardening(self) : false;
-
-	if (pluginMode & ModeReport) {
-		SYSLOG("amfipresence", "AMFI reports iCloud entitlement hardening = %d (report only)", current);
-		return current;
-	}
-
-	if (!current)
-		DBGLOG("amfipresence", "forcing AMFI iCloud entitlement hardening on");
-
-	return true;
-}
-
-/**
- *  Check that the machine was booted with AMFI's signature work out of the
- *  way, which is the only configuration this plugin is meant for. The verdict
- *  is always logged so an inactive plugin is visible in the boot log.
- */
 /**
  *  Check that the machine was booted with AMFI relaxed, which is the only configuration this plugin
  *  is meant for. The verdict is always logged so an inactive plugin is visible in the boot log.
@@ -394,6 +390,275 @@ static bool amfiBypassRequested(int &amfiMask) {
 		   hasMask ? "" : "unset/", static_cast<unsigned>(hasMask ? amfiMask : 0),
 		   hasOutOfMyWay ? "" : "unset/", static_cast<unsigned>(hasOutOfMyWay ? outOfMyWay : 0));
 	return false;
+}
+
+static bool forceHardening(mach_vm_address_t variable) {
+	if (MachInfo::setKernelWriting(true, KernelPatcher::kernelWriteLock) != KERN_SUCCESS)
+		return false;
+
+	*reinterpret_cast<volatile int32_t *>(variable) = 1;
+
+	MachInfo::setKernelWriting(false, KernelPatcher::kernelWriteLock);
+
+	return *reinterpret_cast<const volatile int32_t *>(variable) == 1;
+}
+
+/// Layout offsets of AppleMobileFileIntegrity, measured from the start of the image that processKext
+/// hands over. Relative offsets keep the KASLR slide out of the arithmetic entirely.
+///
+/// 1.9.0: one entry per kernel version, because the layout moves when Apple rebuilds the kext. The
+/// version is read from the kernel's `version` string, and the first entry is also the fallback when
+/// the string cannot be read. Measured on the live BootKernelExtensions 25.6.0: TCC getter at
+/// image + 0x7b19 landing on image + 0x3ebe8, iCloud getter at +0x7b29 landing on +0x3ebec. Twelve
+/// getters share that shape on 25G342, so every candidate is verified against these numbers.
+struct HardeningOffsets {
+	const char *kernelVersion;
+	size_t getterTCC;
+	size_t varOffTCC;
+	size_t getterICloud;
+	size_t varOffICloud;
+};
+
+static constexpr HardeningOffsets kOffsetTable[] {
+	{"25.6.0", 0x7b19, 0x3ebe8, 0x7b29, 0x3ebec},
+};
+
+/// Read "Darwin Kernel Version 25.6.0: ..." from the kernel's `version` symbol and keep just the
+/// version number. Returns nullptr when the symbol or the text is missing, so callers fall back to
+/// the first table entry instead of guessing.
+static const char *kernelVersionString(KernelPatcher &patcher) {
+	static char build[24];
+	if (build[0] != '\0')
+		return build;
+
+	auto address = patcher.solveSymbol(KernelPatcher::KernelID, "_version");
+	if (address == 0) {
+		patcher.clearError();
+		return nullptr;
+	}
+
+	const char *text = reinterpret_cast<const char *>(address);
+	const char *marker = "Version ";
+	const char *start = nullptr;
+
+	for (const char *p = text; p != nullptr && *p != '\0' && p < text + 512; ++p) {
+		if (!strncmp(p, marker, strlen(marker))) {
+			start = p + strlen(marker);
+			break;
+		}
+	}
+
+	if (start == nullptr)
+		return nullptr;
+
+	size_t used = 0;
+	while (*start != '\0' && *start != ':' && *start != ' ' && used + 1 < sizeof(build))
+		build[used++] = *start++;
+	build[used] = '\0';
+
+	return used != 0 ? build : nullptr;
+}
+
+/// Pick the offsets for the running kernel. Unknown versions return the first entry, which is the
+/// current layout, so the kext keeps working on the build it was written for.
+static const HardeningOffsets &offsetsForKernel(KernelPatcher &patcher) {
+	const char *version = kernelVersionString(patcher);
+
+	if (version != nullptr) {
+		for (auto &entry : kOffsetTable) {
+			if (!strcmp(entry.kernelVersion, version))
+				return entry;
+		}
+
+		char note[160];
+		snprintf(note, sizeof(note), "kernel %s not in table, using %s", version, kOffsetTable[0].kernelVersion);
+		SYSLOG("amfipresence", "%s", note);
+		publishStatus("img", note);
+	}
+
+	return kOffsetTable[0];
+}
+
+/// Last resort, and independent of where the image starts: these getters are compiled as a run of
+/// five 16-byte functions (variables 0xBdc, 0xBe0, 0xBe8, 0xBEc and one outlier). TCC is the fourth
+/// of the run and iCloud the fifth. Belts are required at this point because the base the patcher
+/// reports is the only thing that can shift the absolute offsets.
+static mach_vm_address_t findRunGetter(mach_vm_address_t imageBase, size_t imageSize, const char *key) {
+	auto base = reinterpret_cast<const uint8_t *>(imageBase);
+	size_t span = 0x0b + sizeof(kGetterTail);
+	if (imageSize <= span)
+		return 0;
+
+	size_t hits[64] {};
+	size_t count = 0;
+
+	for (size_t off = 0; off + span <= imageSize && count < arrsize(hits); ++off) {
+		if (memcmp(base + off, kGetterHead, sizeof(kGetterHead)) != 0)
+			continue;
+		if (memcmp(base + off + 0x0b, kGetterTail, sizeof(kGetterTail)) != 0)
+			continue;
+		hits[count++] = off;
+	}
+
+	for (size_t first = 0; first < count; ++first) {
+		size_t run = 1;
+		while (first + run < count && hits[first + run] == hits[first + run - 1] + 16)
+			++run;
+		if (run < 5)
+			continue;
+
+		size_t index = !strcmp(key, "icloud") ? 4 : 3;
+		if (index >= run)
+			return 0;
+
+		size_t off = hits[first + index];
+		int32_t disp = 0;
+		memcpy(&disp, base + off + 6, sizeof(disp));
+
+		// The two functions must act on variables four bytes apart; anything else is a different run.
+		size_t next = hits[first + (index == 3 ? 4 : index)];
+		int32_t nextDisp = 0;
+		memcpy(&nextDisp, base + next + 6, sizeof(nextDisp));
+		int64_t varOff = static_cast<int64_t>(off) + 0x0b + static_cast<int64_t>(disp);
+		int64_t nextVarOff = static_cast<int64_t>(next) + 0x0b + static_cast<int64_t>(nextDisp);
+		if (varOff % 4 != 0 || nextVarOff - varOff != 4)
+			continue;
+
+		return imageBase + static_cast<mach_vm_address_t>(off);
+	}
+
+	return 0;
+}
+
+/// Write 1 into one hardening variable, but only after proving the address is the right one.
+///
+/// 1.8.4 history: 1.8.3 derived the slide from the kernel collection header it found by walking back
+/// from &IOLog, and assumed that header sits 0x100000 under the kernel text base. It sits 0xE8000
+/// under it, so the getter was read ~96 KB past its real address: shape-mismatch every boot and no
+/// patch was ever applied. Nothing here uses a slide. The variable is confirmed three ways before the
+/// write: the getter shape, the displacement landing on the documented offset, and the current value
+/// being a hardening flag (0 or 1). Any failure logs and writes nothing.
+static bool patchHardening(mach_vm_address_t imageBase, size_t imageSize, const char *key,
+                           size_t getterOffset, size_t varOffset) {
+	char value[192];
+	mach_vm_address_t func = imageBase + static_cast<mach_vm_address_t>(getterOffset);
+	mach_vm_address_t variable = 0;
+
+	bool shapeOk = getterOffset + 0x0b + sizeof(kGetterTail) <= imageSize;
+	if (shapeOk) {
+		auto bytes = reinterpret_cast<const uint8_t *>(func);
+		shapeOk = memcmp(bytes, kGetterHead, sizeof(kGetterHead)) == 0 &&
+		          memcmp(bytes + 0x0b, kGetterTail, sizeof(kGetterTail)) == 0;
+		if (shapeOk) {
+			int32_t disp = 0;
+			memcpy(&disp, bytes + 6, sizeof(disp));
+			func = imageBase + static_cast<mach_vm_address_t>(getterOffset);
+			variable = func + 0x0b + static_cast<mach_vm_address_t>(static_cast<int64_t>(disp));
+			shapeOk = variable == imageBase + static_cast<mach_vm_address_t>(varOffset);
+		}
+	}
+
+	if (!shapeOk) {
+		func = findRunGetter(imageBase, imageSize, key);
+		if (func == 0) {
+			snprintf(value, sizeof(value), "not-found img=0x%llx size=%zu want=+0x%zx",
+			         (unsigned long long)imageBase, imageSize, varOffset);
+			SYSLOG("amfipresence", "%s", value);
+			publishStatus("img", value);
+			return false;
+		}
+
+		auto bytes = reinterpret_cast<const uint8_t *>(func);
+		int32_t disp = 0;
+		memcpy(&disp, bytes + 6, sizeof(disp));
+		variable = func + 0x0b + static_cast<mach_vm_address_t>(static_cast<int64_t>(disp));
+		SYSLOG("amfipresence", "%s getter found by scan at img+0x%llx", key,
+		       (unsigned long long)(func - imageBase));
+	}
+
+	int32_t current = *reinterpret_cast<const volatile int32_t *>(variable);
+	if (current != 0 && current != 1) {
+		snprintf(value, sizeof(value), "refused var=0x%llx value=%d",
+		         (unsigned long long)variable, current);
+		SYSLOG("amfipresence", "%s", value);
+		publishStatus("img", value);
+		return false;
+	}
+
+	bool ok = forceHardening(variable);
+
+	if (ok)
+		snprintf(value, sizeof(value), "ok var=0x%llx (was=%d)", (unsigned long long)variable, current);
+	else
+		snprintf(value, sizeof(value), "FAILED var=0x%llx", (unsigned long long)variable);
+	SYSLOG("amfipresence", "%s", value);
+	publishStatus(key, value);
+	return ok;
+}
+
+/// True once the image that holds the hardening getters was found and patched.
+///
+/// 1.8.4: processKext runs more than once on this machine, with images that are not the one holding
+/// the getters (measured: 0xffffff801b119000, 671744 bytes, while AMFI itself is at
+/// 0xffffff8001b72000). The last call used to overwrite the published status with its own
+/// "not-found", which hid the result of the real one. The first image that verifies wins, and the
+/// rest are ignored.
+static bool tccPatched = false;
+
+/// 1.9.1: the image that held the getters, kept so the iCloud half can be finished from init() after
+/// the boot-arg is readable. Without this, `amfipresence=0x2` patched TCC only.
+static mach_vm_address_t hardeningImage;
+static size_t hardeningSize;
+static size_t icloudGetterOff;
+static size_t icloudVarOff;
+static bool icloudPatched;
+
+void AMFIPresencePlugin::processKext(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+	applyRequestedMode();
+
+	if (pluginMode & ModeReport) {
+		publishStatus("tcc-report", "n/a");
+		patcher.clearError();
+		return;
+	}
+
+	if (pluginMode & ModeLV) {
+		lvRouteKext(patcher, index, address, size,
+		            "__Z30_file_check_library_validationP4procP8fileglobxxm",
+		            wrapFileCheckLV, orgFileCheckLV30, "lv-kext-30");
+		lvRouteKext(patcher, index, address, size,
+		            "__ZL29_file_check_library_validationP4procP8fileglobxxm",
+		            wrapFileCheckLV, orgFileCheckLV29, "lv-kext-29");
+	}
+
+	if (tccPatched)
+		return;
+
+	char info[160];
+	snprintf(info, sizeof(info), "trying img=0x%llx size=%zu", (unsigned long long)address, size);
+	publishStatus("img", info);
+
+	const HardeningOffsets &offsets = offsetsForKernel(patcher);
+
+	if (!patchHardening(address, size, "tcc", offsets.getterTCC, offsets.varOffTCC))
+		return;
+
+	tccPatched = true;
+	hardeningImage = address;
+	hardeningSize = size;
+	icloudGetterOff = offsets.getterICloud;
+	icloudVarOff = offsets.varOffICloud;
+
+	if (pluginMode & ModeICloud) {
+		if (patchHardening(address, size, "icloud", icloudGetterOff, icloudVarOff))
+			icloudPatched = true;
+	}
+
+	// 1.9.4: no registry write from here. 1.9.3 called publishRegistry() at the end of this callback,
+	// and the boot after it never reached login (no panic, no kernel log - the signature of a stall,
+	// not a fault). This callback runs on the kext-load thread while IOKit is still matching the
+	// service, and setProperty() takes the registry lock from a different thread than the one that
+	// holds it. Status stays with probe(), which is the entry point measured to run on 25.6.0.
 }
 
 void AMFIPresencePlugin::init() {
@@ -432,11 +697,21 @@ void AMFIPresencePlugin::init() {
 
 	snprintf(nvStage, sizeof(nvStage), "guard-pass");
 
-	uint32_t requestedMode = 0;
-	if (PE_parse_boot_argn("amfipresence", &requestedMode, sizeof(requestedMode)))
-		pluginMode = requestedMode;
+	applyRequestedMode();
 
 	bool reportOnly = (pluginMode & ModeReport) != 0;
+
+	// 1.9.1: finish the iCloud half here when processKext ran before the boot-arg was readable.
+	if (!reportOnly && !icloudPatched && (pluginMode & ModeICloud) && hardeningImage != 0) {
+		if (patchHardening(hardeningImage, hardeningSize, "icloud", icloudGetterOff, icloudVarOff))
+			icloudPatched = true;
+		SYSLOG("amfipresence", "iCloud patch finished from init()");
+
+		// 1.9.2: probe() publishes the registry copy and can run before init() (measured on 1.9.1:
+		// tcc visible, icloud missing although the slot was filled here). Publish again after the
+		// late patch; when init() runs first, selfInstance is still null and probe() covers it later.
+		publishRegistry();
+	}
 
 	// No 0x80 bit means signature enforcement is still on and WindowServer will refuse the ad-hoc
 	// Metal bundle unless library validation is bypassed. Doing it automatically here turns a
@@ -620,6 +895,8 @@ void AMFIPresencePlugin::publishRegistry() {
 	put("stage", nvStage);
 	put("diag", nvDiag);
 	put("tcc", nvTcc);
+	put("icloud", nvICloud);
+	put("img", nvImg);
 }
 
 static AMFIPresencePlugin amfiPresence;

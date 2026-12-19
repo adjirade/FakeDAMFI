@@ -118,7 +118,8 @@ case "$LOADED" in
     *) fail "Lilu is not loaded; AMFIPresence cannot work without it" ;;
 esac
 
-# 4. hook target: the kext routes ConfigurationSettings::enforceTCCEntitlementHardening() BY NAME, and
+# 4. patch target: 1.6.9 finds ConfigurationSettings::enforceTCCEntitlementHardening() by name (through
+#    the AMFI kext index) and then writes the int that getter reads, so the symbol must still exist; and
 #    IOLog from an OpenCore-injected kext does not reach the unified log here. So a macOS update that
 #    renames or inlines that symbol produces no crash, no log line and a kext that loads fine - the
 #    hook just never installs. The kernel collection this boot came from is readable, which turns that

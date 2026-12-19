@@ -8,7 +8,7 @@
 # `make deps` to fetch them.
 
 PRODUCT       := AMFIPresence
-VERSION       := 1.6.5
+VERSION       := 1.9.4
 BUNDLE        := build/$(PRODUCT).kext
 OBJDIR        := build/obj
 SDK           ?= $(shell xcrun --sdk macosx --show-sdk-path)
